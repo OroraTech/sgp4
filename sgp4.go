@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"time"
+	"cmp"
 )
 
 const MinElevationForPass = 10.0 // degrees
@@ -365,15 +366,17 @@ func (tle *TLE) GeneratePassesWithHorizon(horizon *Horizon, obsLat, obsLng, obsA
 	// findCrossingPoint finds the exact second the satellite crosses the horizon (0° elevation)
 	// between time1 and time2. `findingAOS` should be true for AOS, false for LOS.
 	findCrossingPoint := func(horizon *Horizon, time1, time2 time.Time, findingAOS bool) (time.Time, error) {
-		var middleTime time.Time
-		var err error
-		var newObserverAngle *Observation
+		middleTime := time1
+		newObserverAngle, err := getLookAngleAtTime(middleTime)
+		if err != nil {
+			return time.Time{}, err
+		}
 
 		/*
 		 * loop until we zeroed in on the root below a second time diff
 		 */
-		for time2.Sub(time1).Seconds() > 1.0 {
-			middleTime = time1.Add(time.Second * time.Duration(time2.Sub(time1).Seconds()/2.0))
+		for time2.Sub(time1) > time.Second {
+			middleTime = time1.Add(time2.Sub(time1) / 2)
 
 			/*
 			 * calculate elevation at time
@@ -410,13 +413,28 @@ func (tle *TLE) GeneratePassesWithHorizon(horizon *Horizon, obsLat, obsLng, obsA
 
 	// findMaxElevation finds the maximum elevation between aos and los times.
 	findMaxElevation := func(aos, los time.Time) (maxEl float64, maxElTime time.Time, err error) {
-		timeStep := (los.Sub(aos).Seconds()) / 9.0
+		if !aos.Before(los) {
+			angle, err := getLookAngleAtTime(aos)
+			if err != nil {
+				return math.NaN(), time.Time{}, err
+			}
+			return angle.LookAngles.Elevation, aos, nil
+		}
+
+		timeStep := los.Sub(aos) / 9
+		if timeStep <= 0 {
+			angle, err := getLookAngleAtTime(aos)
+			if err != nil {
+				return math.NaN(), time.Time{}, err
+			}
+			return angle.LookAngles.Elevation, aos, nil
+		}
 		currentTime := aos       //! current time
 		endTime := los           //! end time of search period
 		var maxElevation float64 //! max elevation
 		var maxElevationTime time.Time
 
-		for timeStep > 1.0 {
+		for {
 			maxElevation = -math.MaxFloat64
 
 			for currentTime.Before(endTime) {
@@ -436,7 +454,7 @@ func (tle *TLE) GeneratePassesWithHorizon(horizon *Horizon, obsLat, obsLng, obsA
 					/*
 					 * move time along
 					 */
-					currentTime = currentTime.Add(time.Second * time.Duration(timeStep))
+					currentTime = currentTime.Add(timeStep)
 					if currentTime.After(endTime) {
 						/*
 						 * dont go past end time
@@ -457,11 +475,17 @@ func (tle *TLE) GeneratePassesWithHorizon(horizon *Horizon, obsLat, obsLng, obsA
 			/*
 			 * make current time of search period to 2 time steps back
 			 */
-			currentTime = currentTime.Add(time.Second * time.Duration(-2.0*timeStep))
+			currentTime = currentTime.Add(-2 * timeStep)
+			if currentTime.Before(aos) {
+				currentTime = aos
+			}
 			/*
 			 * recalculate time step
 			 */
-			timeStep = (endTime.Sub(currentTime).Seconds()) / 9.0
+			timeStep = endTime.Sub(currentTime) / 9
+			if timeStep <= time.Second {
+				break
+			}
 		}
 		return maxElevation, maxElevationTime, nil
 	}
@@ -481,7 +505,7 @@ func (tle *TLE) GeneratePassesWithHorizon(horizon *Horizon, obsLat, obsLng, obsA
 		for currentObservation.LookAngles.Elevation >= horizon.GetElevation(currentObservation.LookAngles.Azimuth) {
 			currentObservation, err = getLookAngleAtTime(currentTime)
 			if err != nil {
-				break // Stop if we encounter an error during propagation
+				return passes, err
 			}
 			currentTime = currentTime.Add(step * -1) // Step backwards in time
 		}
@@ -498,11 +522,11 @@ func (tle *TLE) GeneratePassesWithHorizon(horizon *Horizon, obsLat, obsLng, obsA
 		 * calculate next elevation
 		 */
 		nextObservation, err := getLookAngleAtTime(nextTime)
-		nextObservationElevationThreshold := horizon.GetElevation(nextObservation.LookAngles.Azimuth)
-		currentObservationElevationThreshold := horizon.GetElevation(currentObservation.LookAngles.Azimuth)
 		if err != nil {
 			return passes, err
 		}
+		nextObservationElevationThreshold := horizon.GetElevation(nextObservation.LookAngles.Azimuth)
+		currentObservationElevationThreshold := horizon.GetElevation(currentObservation.LookAngles.Azimuth)
 		if currentObservation.LookAngles.Elevation < currentObservationElevationThreshold && nextObservation.LookAngles.Elevation >= nextObservationElevationThreshold {
 			/*
 			 * find the point at which the satellite crossed the horizon
@@ -531,10 +555,36 @@ func (tle *TLE) GeneratePassesWithHorizon(horizon *Horizon, obsLat, obsLng, obsA
 			}
 		}
 		if foundAos && foundLos {
-			maxElevation, maxElevationTime, _ := findMaxElevation(aosTime, losTime)
-			aosObs, _ := getLookAngleAtTime(aosTime)
-			maxElObs, _ := getLookAngleAtTime(maxElevationTime)
-			losObs, _ := getLookAngleAtTime(losTime)
+			maxElevation, maxElevationTime, err := findMaxElevation(aosTime, losTime)
+			if err != nil {
+				return passes, err
+			}
+			aosObs, err := getLookAngleAtTime(aosTime)
+			if err != nil {
+				return passes, err
+			}
+
+			maxElevPassFromPoints := slices.MaxFunc(passDataPoints, func(a, b PassDataPoint) int {
+				return cmp.Compare(a.Elevation, b.Elevation)
+			})
+
+			if (maxElevPassFromPoints.Elevation > maxElevation) {
+				maxElevation = maxElevPassFromPoints.Elevation
+				maxElevationTime = maxElevPassFromPoints.Timestamp
+			}
+
+			maxElObs, err := getLookAngleAtTime(maxElevationTime)
+			if err != nil {
+				return passes, err
+			}
+			losObs, err := getLookAngleAtTime(losTime)
+			if err != nil {
+				return passes, err
+			}
+
+			if (maxElevPassFromPoints.Elevation < maxElevation) {
+				passDataPoints = append(passDataPoints,	passDataPointFromObservation(maxElevationTime, maxElObs))
+			}
 
 			passDataPoints = append(passDataPoints,
 				passDataPointFromObservation(aosTime, aosObs),
@@ -542,7 +592,7 @@ func (tle *TLE) GeneratePassesWithHorizon(horizon *Horizon, obsLat, obsLng, obsA
 				passDataPointFromObservation(losTime, losObs),
 			)
 			slices.SortFunc(passDataPoints, func(a, b PassDataPoint) int {
-				return int(a.Timestamp.Sub(b.Timestamp).Seconds())
+				return a.Timestamp.Compare(b.Timestamp)
 			})
 
 			pd := PassDetails{
@@ -565,6 +615,12 @@ func (tle *TLE) GeneratePassesWithHorizon(horizon *Horizon, obsLat, obsLng, obsA
 			foundLos = false
 			passDataPoints = []PassDataPoint{}
 			nextTime = losTime.Add(time.Duration(30) * time.Minute) // Skip 30 minutes
+			if nextTime.Before(stop) {
+				nextObservation, err = getLookAngleAtTime(nextTime)
+				if err != nil {
+					return passes, err
+				}
+			}
 		}
 
 		currentTime = nextTime
